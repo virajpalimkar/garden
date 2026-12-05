@@ -12,58 +12,56 @@
 <body>
 <canvas id="c" width="800" height="800"></canvas>
 <script>
-// Seeded random so the sprig looks the same every time
+// ---------- shared drawing engine ----------
 let seed = 11;
 const rnd = () => { seed = (seed * 16807) % 2147483647; return (seed - 1) / 2147483646; };
 const lerp = (a, b, t) => a + (b - a) * t;
+const clamp01 = t => Math.max(0, Math.min(1, t));
 const mix = (c1, c2, t) => [lerp(c1[0], c2[0], t), lerp(c1[1], c2[1], t), lerp(c1[2], c2[2], t)];
+const shade = (c, k) => [c[0] * k, c[1] * k, c[2] * k];
+const STEP = 1.1, DOT = 1.6;
 
-const regions = []; // each region is a function that paints onto the offscreen canvas
+const regions = []; // each region paints itself onto the offscreen canvas when revealed
 
-// A petal or leaf: grows from (cx,cy) in direction ang, length L, half-width W.
-// colorAt(t, s) gives the color at t (0 base .. 1 tip) and s (-1 edge .. 1 edge).
-function blade(cx, cy, ang, L, W, skew, pow, colorAt, glow) {
-  const ca = Math.cos(ang), sa = Math.sin(ang), step = 1.5;
-  const bands = new Map();
-  const R = L + 2;
-  for (let x = -R; x <= R; x += step) for (let y = -R; y <= R; y += step) {
-    const u = x * ca + y * sa, v = -x * sa + y * ca;
-    if (u < 0 || u > L) continue;
-    const t = u / L;
-    const w = W * Math.pow(Math.sin(Math.PI * Math.pow(t, skew)), pow);
-    if (w <= 0 || Math.abs(v) > w) continue;
-    let c = colorAt(t, v / w);
-    const n = (rnd() - 0.5) * 14;
-    c = c.map(k => Math.max(0, Math.min(255, Math.round((k + n) / 6) * 6)));
-    const key = c.join(',');
-    if (!bands.has(key)) bands.set(key, []);
-    bands.get(key).push([cx + x, cy + y]);
-  }
+function addBands(bands, glow) {
   regions.push(g => {
-    if (glow) { g.shadowColor = glow; g.shadowBlur = 6; }
+    if (glow) { g.shadowColor = glow; g.shadowBlur = 5; }
     for (const [key, pts] of bands) {
       g.fillStyle = `rgb(${key})`;
-      for (const p of pts) g.fillRect(p[0] - 1.1, p[1] - 1.1, 2.2, 2.2);
+      for (let i = 0; i < pts.length; i += 2) g.fillRect(pts[i] - DOT / 2, pts[i + 1] - DOT / 2, DOT, DOT);
     }
     g.shadowBlur = 0;
   });
 }
-
-// Stem as a dotted, slightly shaded line
-function stem(points, width, color) {
-  regions.push(g => {
-    for (let i = 0; i < points.length; i++) {
-      const [x, y] = points[i];
-      const w = width * (1 - 0.5 * i / points.length);
-      for (let k = 0; k < 6; k++) {
-        const c = mix(color, [20, 50, 20], rnd() * 0.5);
-        g.fillStyle = `rgb(${c.map(Math.round).join(',')})`;
-        g.fillRect(x + (rnd() - 0.5) * w - 1, y + (rnd() - 0.5) * w - 1, 2.2, 2.2);
-      }
-    }
-  });
+function put(bands, x, y, c, noise = 8) {
+  const n = (rnd() - 0.5) * noise;
+  const key = c.map(k => Math.max(0, Math.min(255, Math.round((k + n) / 5) * 5))).join(',');
+  let a = bands.get(key);
+  if (!a) bands.set(key, a = []);
+  a.push(x, y);
 }
 
+// A petal, leaf or bud. Grows from (x,y) toward angle ang. Length L, half-width W.
+// skew moves the widest point (>1 = toward tip), pow rounds the outline, bend curves the axis.
+// color(t, s) -> rgb, t: 0 base .. 1 tip, s: -1 .. 1 across the width (null = skip pixel)
+function blade(o) {
+  const { x: cx, y: cy, ang, L, W, color } = o;
+  const skew = o.skew ?? 1, pow = o.pow ?? 0.8, bend = o.bend ?? 0;
+  const ca = Math.cos(ang), sa = Math.sin(ang), bands = new Map();
+  const R = L + W + Math.abs(bend) * L + 2;
+  for (let x = -R; x <= R; x += STEP) for (let y = -R; y <= R; y += STEP) {
+    const u = x * ca + y * sa, v = -x * sa + y * ca;
+    if (u < 0 || u > L) continue;
+    const t = u / L, vc = v - bend * L * t * t;
+    const w = W * Math.pow(Math.sin(Math.PI * Math.pow(t, skew)), pow);
+    if (!(w > 0.3) || Math.abs(vc) > w) continue;
+    const c = color(t, vc / w, u, vc);
+    if (c) put(bands, cx + x, cy + y, c, o.noise ?? 8);
+  }
+  addBands(bands, o.glow);
+}
+
+// Quadratic curve as point list
 function curve(p0, p1, p2, n) {
   const out = [];
   for (let i = 0; i <= n; i++) {
@@ -72,91 +70,182 @@ function curve(p0, p1, p2, n) {
   }
   return out;
 }
-
-// ---- colors ----
-const WHITE = [252, 250, 244], CREAM = [236, 238, 205], PINK = [236, 170, 190];
-const LEAF_DARK = [24, 78, 34], LEAF = [52, 124, 52], VEIN = [120, 170, 90];
-
-const petalColor = (t, s) => {
-  let c = mix(CREAM, WHITE, Math.min(1, t * 2.2));
-  c = mix(c, [205, 205, 195], Math.abs(s) * 0.25 * t); // soft edge shading
-  return c;
-};
-const budColor = (t, s) => mix(mix(WHITE, PINK, Math.pow(t, 1.6)), [170, 120, 140], Math.abs(s) * 0.3);
-const leafColor = (t, s) => {
-  const a = Math.abs(s);
-  if (a < 0.07) return VEIN;
-  return mix(LEAF, LEAF_DARK, a * 0.9 + (1 - t) * 0.1);
+const angleAt = (pts, i) => {
+  const a = pts[Math.max(0, i - 2)], b = pts[Math.min(pts.length - 1, i + 2)];
+  return Math.atan2(b[1] - a[1], b[0] - a[0]);
 };
 
-// ---- layout (centered on 0,0) ----
-const main = curve([20, 300], [-70, 60], [-10, -170], 160);
-const stemAt = t => main[Math.round(t * (main.length - 1))];
-
-const stems = [], leaves = [], buds = [], flowers = [];
-stems.push(() => stem(main, 7, [70, 120, 55]));
-
-// leaves in pairs along the main stem
-[0.18, 0.38, 0.58, 0.76].forEach((t, i) => {
-  const [x, y] = stemAt(t);
-  const side = i % 2 ? 1 : -1;
-  leaves.push(() => blade(x, y, -Math.PI / 2 + side * (1.0 + rnd() * 0.3), 95 - i * 10, 28 - i * 2, 1.0, 0.85, leafColor));
-  leaves.push(() => blade(x, y, -Math.PI / 2 - side * (0.9 + rnd() * 0.3), 80 - i * 8, 24 - i * 2, 1.0, 0.85, leafColor));
-});
-
-// flowers: [attach t on stem, flower x, y, petal count, size]
-const flowerSpots = [
-  [1.00, -10, -200, 5, 52],
-  [0.80, 95, -120, 5, 46],
-  [0.70, -125, -95, 6, 44],
-  [0.55, 75, -20, 5, 48],
-  [0.45, -115, 20, 5, 40],
-  [0.30, 60, 95, 6, 42],
-];
-flowerSpots.forEach(([t, fx, fy, n, size]) => {
-  const s = stemAt(t);
-  const mid = [(s[0] + fx) / 2 + (rnd() - 0.5) * 30, (s[1] + fy) / 2 - 20];
-  if (t < 1) stems.push(() => stem(curve(s, mid, [fx, fy], 40), 4, [80, 130, 60]));
-  const rot = rnd() * Math.PI * 2;
-  for (let k = 0; k < n; k++) {
-    const a = rot + k * Math.PI * 2 / n + (rnd() - 0.5) * 0.15;
-    flowers.push(() => blade(fx, fy, a, size * (0.9 + rnd() * 0.2), size * 0.36, 1.5, 0.75, petalColor, 'rgba(255,255,240,0.35)'));
+// A rounded stem along a point list, lit from one side
+function stem(pts, w0, w1, base) {
+  const bands = new Map();
+  for (let i = 0; i < pts.length - 1; i++) {
+    const [x, y] = pts[i], a = angleAt(pts, i) + Math.PI / 2;
+    const w = lerp(w0, w1, i / (pts.length - 1));
+    const seg = Math.hypot(pts[i + 1][0] - x, pts[i + 1][1] - y);
+    for (let d = 0; d < seg; d += STEP) {
+      const fx = x + (pts[i + 1][0] - x) * d / seg, fy = y + (pts[i + 1][1] - y) * d / seg;
+      for (let s = -w; s <= w; s += STEP) {
+        const k = s / w;
+        const light = 0.65 + 0.45 * Math.cos((k + 0.35) * Math.PI / 2.2);
+        put(bands, fx + Math.cos(a) * s, fy + Math.sin(a) * s, shade(base, light), 10);
+      }
+    }
   }
-  flowers.push(() => blade(fx - 3, fy - 3, Math.PI / 4, 8, 4, 1, 1, () => [214, 210, 120]));
-});
+  addBands(bands);
+}
 
-// buds: [x, y, angle]
-[[-60, -235, -1.9], [40, -215, -1.2], [135, -160, -0.7], [-170, -125, -2.4], [120, 20, -0.4], [-160, 55, 2.9]].forEach(([bx, by, a]) => {
-  const s = stemAt(0.5 + rnd() * 0.5);
-  stems.push(() => stem(curve([bx - Math.cos(a) * 40, by - Math.sin(a) * 40], [bx - Math.cos(a) * 20, by - Math.sin(a) * 20], [bx, by], 20), 3, [90, 135, 65]));
-  buds.push(() => blade(bx, by, a, 34, 7, 1.3, 0.8, budColor));
-});
+// Round blob (flower centres, pollen, stigma)
+function blob(x, y, r, color) {
+  const bands = new Map();
+  for (let dx = -r; dx <= r; dx += STEP) for (let dy = -r; dy <= r; dy += STEP) {
+    const d = Math.hypot(dx, dy) / r;
+    if (d <= 1) put(bands, x + dx, y + dy, color(d, dx / r, dy / r));
+  }
+  addBands(bands);
+}
 
-// build in reveal order: stems, leaves, buds, then flowers petal by petal
-[...stems, ...leaves, ...buds, ...flowers].forEach(f => f());
-
-// ---- animation ----
-const canvas = document.getElementById('c');
-const ctx = canvas.getContext('2d');
-const off = document.createElement('canvas');
-off.width = off.height = 800;
-const g = off.getContext('2d');
-g.translate(400, 430);
-
-let revealed = 0, angle = 0, frame = 0;
-function step() {
-  frame++;
-  if (revealed < regions.length && frame % 5 === 0) regions[revealed++](g);
-  angle += 0.0015; // clockwise rotation
-  ctx.setTransform(1, 0, 0, 1, 0, 0);
-  ctx.fillStyle = '#000';
-  ctx.fillRect(0, 0, 800, 800);
-  ctx.setTransform(1, 0, 0, 1, 400, 400);
-  ctx.rotate(angle);
-  ctx.drawImage(off, -400, -400);
+function animate(interval, centerY) {
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d');
+  const off = document.createElement('canvas');
+  off.width = off.height = 800;
+  const g = off.getContext('2d');
+  g.translate(400, centerY);
+  let revealed = 0, angle = 0, frame = 0;
+  function step() {
+    frame++;
+    if (revealed < regions.length && frame % interval === 0) regions[revealed++](g);
+    angle += 0.0015; // clockwise rotation
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.fillStyle = '#000';
+    ctx.fillRect(0, 0, 800, 800);
+    ctx.setTransform(1, 0, 0, 1, 400, 400);
+    ctx.rotate(angle);
+    ctx.drawImage(off, -400, -400);
+    requestAnimationFrame(step);
+  }
   requestAnimationFrame(step);
 }
-requestAnimationFrame(step);
+
+// ---------- jasmine sprig ----------
+const WHITE = [253, 252, 247], CREAM = [228, 234, 196], GREY = [196, 198, 190], PINK = [232, 160, 186];
+const LEAF_DARK = [18, 64, 28], LEAF = [46, 118, 48], LEAF_SHINE = [110, 170, 92], VEIN = [128, 178, 96];
+const STEM = [74, 118, 54];
+
+// petal: creamy base, white body, grooved midline, faint veins, soft edges, one side lit (twist)
+const petalColor = (lit, blush) => (t, s) => {
+  const a = Math.abs(s);
+  let c = mix(CREAM, WHITE, clamp01(t * 2.4));
+  if (blush) c = mix(c, PINK, clamp01((a - 0.55) * 1.6) * (1 - t) * blush);
+  if (a < 0.05 && t > 0.08 && t < 0.92) c = mix(c, GREY, 0.45);              // midline groove
+  if (Math.abs(a - 0.45) < 0.035 && t > 0.15 && t < 0.8) c = mix(c, GREY, 0.18); // side veins
+  const edge = clamp01((a - 0.75) * 3);
+  c = mix(c, GREY, edge * 0.45);
+  return shade(c, 1 + 0.06 * s * lit - 0.08 * (1 - t) * (1 - t));
+};
+const budColor = (t, s) => {
+  const a = Math.abs(s);
+  let c = mix(WHITE, PINK, Math.pow(t, 1.4) * 0.9);
+  // twisted stripes of a furled bud
+  if ((((t * 6 + s * 1.2) % 1) + 1) % 1 < 0.12) c = shade(c, 0.86);
+  return shade(c, 1.04 - a * a * 0.3);
+};
+const tubeColor = (t, s) => shade(mix(CREAM, [215, 225, 170], t * 0.3), 1.02 - Math.abs(s) * 0.25);
+const sepalColor = (t, s) => shade(mix([70, 120, 55], [110, 155, 75], t), 1 - Math.abs(s) * 0.3);
+const leafColor = shine => (t, s) => {
+  const a = Math.abs(s);
+  if (a < 0.045 && t < 0.95) return mix(VEIN, LEAF, t * 0.4);                 // midrib
+  // side veins that sweep forward from the midrib
+  const vein = (((t * 8 - a * 1.6) % 1) + 1) % 1;
+  let c = mix(LEAF, LEAF_DARK, clamp01(a * 0.8 + (1 - t) * 0.15));
+  if (vein < 0.06 && a < 0.82 && t > 0.06 && t < 0.92) c = mix(c, VEIN, 0.45);
+  // glossy highlight on one half
+  const g = Math.exp(-Math.pow((s * shine - 0.45) / 0.18, 2)) * Math.sin(Math.PI * t);
+  c = mix(c, LEAF_SHINE, g * 0.5);
+  return mix(c, LEAF_DARK, clamp01((a - 0.9) * 8) * 0.6);                     // dark rim
+};
+
+// ---- stems ----
+const main = curve([40, 335], [-95, 80], [-10, -175], 200);
+const at = (pts, t) => Math.round(t * (pts.length - 1));
+const P = (pts, t) => pts[at(pts, t)];
+const right = curve(P(main, 0.5), [110, -10], [185, -95], 120);
+const left = curve(P(main, 0.7), [-130, -60], [-190, -105], 100);
+const low = curve(P(main, 0.28), [70, 150], [115, 120], 60);
+
+const S = [], LV = [], TW = [], BD = [], FL = [];
+S.push(() => stem(main, 4.2, 2.2, STEM), () => stem(right, 2.8, 1.8, STEM), () => stem(left, 2.6, 1.7, STEM), () => stem(low, 2.4, 1.6, STEM));
+
+// leaf pairs along stems
+function leafPair(pts, t, len, flip) {
+  const i = at(pts, t), [x, y] = pts[i], a = angleAt(pts, i);
+  LV.push(() => blade({ x, y, ang: a - (0.9 + rnd() * 0.3), L: len, W: len * 0.3, skew: 0.95, pow: 0.75, bend: -0.05, color: leafColor(flip) }));
+  LV.push(() => blade({ x, y, ang: a + (0.9 + rnd() * 0.3), L: len * 0.92, W: len * 0.29, skew: 0.95, pow: 0.75, bend: 0.05, color: leafColor(-flip) }));
+}
+leafPair(main, 0.12, 92, 1); leafPair(main, 0.33, 86, -1); leafPair(main, 0.58, 76, 1); leafPair(main, 0.82, 60, -1);
+leafPair(right, 0.35, 70, 1); leafPair(right, 0.75, 56, -1);
+leafPair(left, 0.5, 58, 1);
+leafPair(low, 0.6, 52, -1);
+
+// ---- flowers ----
+function twig(from, to) {
+  const mid = [(from[0] + to[0]) / 2 + (rnd() - 0.5) * 18, (from[1] + to[1]) / 2 + (rnd() - 0.5) * 18];
+  TW.push(() => stem(curve(from, mid, to, 30), 1.6, 1.1, [86, 132, 62]));
+}
+function openFlower(x, y, size, n = 5) {
+  const rot = rnd() * Math.PI * 2, spin = rnd() < 0.5 ? 1 : -1, blush = rnd() < 0.4 ? 0.5 : 0;
+  for (let k = 0; k < n; k++) {
+    const a = rot + k * Math.PI * 2 / n + Math.PI / n;
+    BD.push(() => blade({ x, y, ang: a, L: size * 0.35, W: 1.6, color: sepalColor }));
+  }
+  for (let k = 0; k < n; k++) {
+    const a = rot + k * Math.PI * 2 / n + (rnd() - 0.5) * 0.12;
+    FL.push(() => blade({ x, y, ang: a, L: size * (0.92 + rnd() * 0.16), W: size * 0.34, skew: 1.55, pow: 0.72,
+      bend: 0.12 * spin, color: petalColor(spin, blush), glow: 'rgba(255,255,235,0.25)' }));
+  }
+  FL.push(() => blob(x, y, size * 0.13, d => mix([150, 170, 70], [225, 228, 160], d)));
+  FL.push(() => { for (let k = 0; k < 2; k++) blob(x + (k ? 2 : -2), y - 1, 1.6, () => [235, 200, 60]); });
+}
+function halfFlower(x, y, ang, size) { // seen from the side: tube + fanned petals
+  const tx = x + Math.cos(ang) * size * 0.6, ty = y + Math.sin(ang) * size * 0.6;
+  FL.push(() => blade({ x, y, ang, L: size * 0.62, W: 2.6, skew: 1, pow: 0.3, color: tubeColor }));
+  [-0.9, -0.3, 0.3, 0.9].forEach(o => FL.push(() =>
+    blade({ x: tx, y: ty, ang: ang + o, L: size * (0.75 - Math.abs(o) * 0.15), W: size * 0.26, skew: 1.5, pow: 0.7,
+      bend: o * 0.1, color: petalColor(o > 0 ? 1 : -1, 0.3), glow: 'rgba(255,255,235,0.25)' })));
+}
+function bud(x, y, ang, len) {
+  BD.push(() => blade({ x, y, ang, L: len * 0.45, W: 2.2, pow: 0.3, color: tubeColor }));
+  const bx = x + Math.cos(ang) * len * 0.4, by = y + Math.sin(ang) * len * 0.4;
+  BD.push(() => blade({ x: bx, y: by, ang, L: len * 0.62, W: len * 0.15, skew: 1.35, pow: 0.75, color: budColor }));
+  [-0.5, 0.5].forEach(o => BD.push(() => blade({ x, y, ang: ang + o, L: 8, W: 1.4, color: sepalColor })));
+}
+
+// cluster at the main tip
+const tip = P(main, 1);
+[[-12, -215, 44], [-62, -170, 38], [44, -180, 40]].forEach(([fx, fy, s]) => { twig(tip, [fx, fy]); openFlower(fx, fy, s); });
+twig(tip, [10, -245]); bud(10, -245, -1.3, 34);
+twig(tip, [-95, -215]); bud(-95, -215, -2.3, 30);
+// right branch tip
+const rt = P(right, 1);
+[[205, -130, 42], [150, -150, 36]].forEach(([fx, fy, s]) => { twig(rt, [fx, fy]); openFlower(fx, fy, s, 6); });
+twig(rt, [225, -75]); halfFlower(225, -75, -0.2, 42);
+twig(rt, [250, -120]); bud(250, -120, -0.6, 30);
+twig(P(right, 0.6), [150, -20]); bud(150, -20, 0.1, 28);
+// left branch tip
+const lt = P(left, 1);
+[[-210, -150, 40], [-245, -85, 34]].forEach(([fx, fy, s]) => { twig(lt, [fx, fy]); openFlower(fx, fy, s); });
+twig(lt, [-170, -205]); halfFlower(-170, -205, -1.9, 38);
+twig(lt, [-265, -140]); bud(-265, -140, -2.6, 28);
+// low twig
+const lw = P(low, 1);
+[[140, 105, 40], [95, 160, 36]].forEach(([fx, fy, s]) => { twig(lw, [fx, fy]); openFlower(fx, fy, s); });
+twig(lw, [170, 150]); halfFlower(170, 150, 0.6, 36);
+twig(lw, [150, 60]); bud(150, 60, -0.8, 28);
+twig(P(main, 0.2), [-70, 205]); bud(-70, 205, 2.6, 28);
+
+// reveal order: stems, leaves, twigs, buds & sepals, then flowers petal by petal
+[...S, ...LV, ...TW, ...BD, ...FL].forEach(f => f());
+animate(3, 400);
 </script>
 </body>
 </html>

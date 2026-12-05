@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lily</title>
+<style>
+  body{background:#000;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}
+  canvas{display:block;max-width:100vmin;max-height:100vmin}
+</style>
+</head>
+<body>
+<canvas id="c" width="800" height="800"></canvas>
+<script>
+// ---------- shared drawing engine ----------
+let seed = 23;
+const rnd = () => { seed = (seed * 16807) % 2147483647; return (seed - 1) / 2147483646; };
+const lerp = (a, b, t) => a + (b - a) * t;
+const clamp01 = t => Math.max(0, Math.min(1, t));
+const mix = (c1, c2, t) => [lerp(c1[0], c2[0], t), lerp(c1[1], c2[1], t), lerp(c1[2], c2[2], t)];
+const shade = (c, k) => [c[0] * k, c[1] * k, c[2] * k];
+const STEP = 1.1, DOT = 1.6;
+
+const regions = []; // each region paints itself onto the offscreen canvas when revealed
+
+function addBands(bands, glow) {
+  regions.push(g => {
+    if (glow) { g.shadowColor = glow; g.shadowBlur = 5; }
+    for (const [key, pts] of bands) {
+      g.fillStyle = `rgb(${key})`;
+      for (let i = 0; i < pts.length; i += 2) g.fillRect(pts[i] - DOT / 2, pts[i + 1] - DOT / 2, DOT, DOT);
+    }
+    g.shadowBlur = 0;
+  });
+}
+function put(bands, x, y, c, noise = 8) {
+  const n = (rnd() - 0.5) * noise;
+  const key = c.map(k => Math.max(0, Math.min(255, Math.round((k + n) / 5) * 5))).join(',');
+  let a = bands.get(key);
+  if (!a) bands.set(key, a = []);
+  a.push(x, y);
+}
+
+// A petal, leaf or bud. Grows from (x,y) toward angle ang. Length L, half-width W.
+// skew moves the widest point (>1 = toward tip), pow rounds the outline, bend curves the axis.
+// color(t, s) -> rgb, t: 0 base .. 1 tip, s: -1 .. 1 across the width (null = skip pixel)
+function blade(o) {
+  const { x: cx, y: cy, ang, L, W, color } = o;
+  const skew = o.skew ?? 1, pow = o.pow ?? 0.8, bend = o.bend ?? 0;
+  const ca = Math.cos(ang), sa = Math.sin(ang), bands = new Map();
+  const R = L + W + Math.abs(bend) * L + 2;
+  for (let x = -R; x <= R; x += STEP) for (let y = -R; y <= R; y += STEP) {
+    const u = x * ca + y * sa, v = -x * sa + y * ca;
+    if (u < 0 || u > L) continue;
+    const t = u / L, vc = v - bend * L * t * t;
+    const w = W * Math.pow(Math.sin(Math.PI * Math.pow(t, skew)), pow);
+    if (!(w > 0.3) || Math.abs(vc) > w) continue;
+    const c = color(t, vc / w, u, vc);
+    if (c) put(bands, cx + x, cy + y, c, o.noise ?? 8);
+  }
+  addBands(bands, o.glow);
+}
+
+// Quadratic curve as point list
+function curve(p0, p1, p2, n) {
+  const out = [];
+  for (let i = 0; i <= n; i++) {
+    const t = i / n, a = (1 - t) * (1 - t), b = 2 * (1 - t) * t, c = t * t;
+    out.push([a * p0[0] + b * p1[0] + c * p2[0], a * p0[1] + b * p1[1] + c * p2[1]]);
+  }
+  return out;
+}
+const angleAt = (pts, i) => {
+  const a = pts[Math.max(0, i - 2)], b = pts[Math.min(pts.length - 1, i + 2)];
+  return Math.atan2(b[1] - a[1], b[0] - a[0]);
+};
+
+// A rounded stem along a point list, lit from one side
+function stem(pts, w0, w1, base) {
+  const bands = new Map();
+  for (let i = 0; i < pts.length - 1; i++) {
+    const [x, y] = pts[i], a = angleAt(pts, i) + Math.PI / 2;
+    const w = lerp(w0, w1, i / (pts.length - 1));
+    const seg = Math.hypot(pts[i + 1][0] - x, pts[i + 1][1] - y);
+    for (let d = 0; d < seg; d += STEP) {
+      const fx = x + (pts[i + 1][0] - x) * d / seg, fy = y + (pts[i + 1][1] - y) * d / seg;
+      for (let s = -w; s <= w; s += STEP) {
+        const k = s / w;
+        const light = 0.65 + 0.45 * Math.cos((k + 0.35) * Math.PI / 2.2);
+        put(bands, fx + Math.cos(a) * s, fy + Math.sin(a) * s, shade(base, light), 10);
+      }
+    }
+  }
+  addBands(bands);
+}
+
+// Round blob (flower centres, pollen, stigma)
+function blob(x, y, r, color) {
+  const bands = new Map();
+  for (let dx = -r; dx <= r; dx += STEP) for (let dy = -r; dy <= r; dy += STEP) {
+    const d = Math.hypot(dx, dy) / r;
+    if (d <= 1) put(bands, x + dx, y + dy, color(d, dx / r, dy / r));
+  }
+  addBands(bands);
+}
+
+function animate(interval, centerY) {
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d');
+  const off = document.createElement('canvas');
+  off.width = off.height = 800;
+  const g = off.getContext('2d');
+  g.translate(400, centerY);
+  let revealed = 0, angle = 0, frame = 0;
+  function step() {
+    frame++;
+    if (revealed < regions.length && frame % interval === 0) regions[revealed++](g);
+    angle += 0.0015; // clockwise rotation
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.fillStyle = '#000';
+    ctx.fillRect(0, 0, 800, 800);
+    ctx.setTransform(1, 0, 0, 1, 400, 400);
+    ctx.rotate(angle);
+    ctx.drawImage(off, -400, -400);
+    requestAnimationFrame(step);
+  }
+  requestAnimationFrame(step);
+}
+
+// ---------- pink lily ----------
+const THROAT = [196, 214, 112], DEEP = [214, 46, 112], ROSE = [240, 128, 176], EDGE = [252, 238, 244];
+const SPOT = [118, 16, 52], LEAF = [52, 120, 50], LEAF_DARK = [22, 70, 30], LEAF_VEIN = [104, 160, 80];
+const STEM = [70, 120, 52];
+
+// tepal: green-yellow throat, deep pink centre fading to white edges, raised spots, curled tip
+function tepalColor(L, spots, lit) {
+  return (t, s, u, v) => {
+    const a = Math.abs(s);
+    let c = mix(DEEP, ROSE, clamp01(a * 1.3));
+    c = mix(c, EDGE, clamp01((a - 0.62) * 2.8));
+    c = mix(THROAT, c, clamp01((t - 0.08) * 4.5));                         // throat
+    if (a < 0.05 && t < 0.75) c = mix(c, [235, 225, 150], 0.55 * (1 - t));    // nectar groove
+    for (const p of spots) {
+      const du = u - p.t * L, dv = v - p.s;
+      if (du * du + dv * dv < p.r * p.r) { c = mix(c, SPOT, 0.85); break; }
+    }
+    if (Math.abs(a - 0.35) < 0.03 && t > 0.2 && t < 0.85) c = shade(c, 0.93); // veins
+    let k = 1 + 0.08 * s * lit;
+    if (t > 0.82) k *= 1 - (t - 0.82) * 1.4;                               // recurved tip in shadow
+    k *= 0.9 + 0.1 * Math.cos(a * Math.PI / 2);
+    return shade(c, k);
+  };
+}
+function makeSpots(L, W) {
+  const out = [], n = 10 + Math.floor(rnd() * 8);
+  for (let i = 0; i < n; i++) {
+    const t = 0.14 + rnd() * 0.42;
+    out.push({ t, s: (rnd() - 0.5) * W * 0.9 * Math.sin(Math.PI * t), r: 1.4 + rnd() * 1.6 });
+  }
+  return out;
+}
+const leafColor = (t, s) => {
+  const a = Math.abs(s);
+  let c = mix(LEAF, LEAF_DARK, clamp01(a * 0.7 + (1 - t) * 0.2));
+  if (a < 0.06 || Math.abs(a - 0.4) < 0.04 || Math.abs(a - 0.72) < 0.035) c = mix(c, LEAF_VEIN, 0.5); // parallel veins
+  return shade(c, 1 + 0.1 * s);
+};
+const budColor = (t, s) => {
+  const a = Math.abs(s);
+  let c = mix([150, 190, 100], [236, 120, 170], clamp01((t - 0.2) * 1.6));
+  if (Math.abs(s - 0.33) < 0.05 || Math.abs(s + 0.33) < 0.05) c = shade(c, 0.85); // seams between tepals
+  return shade(c, 1.05 - a * a * 0.35);
+};
+
+const S = [], LV = [], BD = [], FL = [], ST = [];
+
+// ---- stem and leaves ----
+const main = curve([10, 340], [-30, 120], [-40, -90], 180);
+const at = (pts, t) => Math.round(t * (pts.length - 1));
+const P = (pts, t) => pts[at(pts, t)];
+const side = curve(P(main, 0.62), [60, 20], [120, -10], 70);
+const budStem1 = curve(P(main, 0.9), [10, -160], [60, -205], 50);
+const budStem2 = curve(P(main, 0.75), [-120, -20], [-185, -40], 50);
+S.push(() => stem(main, 5.5, 4, STEM), () => stem(side, 3.6, 3, STEM), () => stem(budStem1, 3, 2.4, STEM), () => stem(budStem2, 3, 2.4, STEM));
+
+[0.08, 0.18, 0.28, 0.38, 0.48, 0.57, 0.68].forEach((t, i) => {
+  const k = at(main, t), [x, y] = main[k], a = angleAt(main, k), dir = i % 2 ? 1 : -1;
+  LV.push(() => blade({ x, y, ang: a + dir * (0.55 + rnd() * 0.25), L: 120 - i * 9, W: 11, skew: 0.85, pow: 0.85, bend: -dir * 0.06, color: leafColor }));
+});
+
+// ---- buds ----
+BD.push(() => blade({ x: 60, y: -205, ang: -0.9, L: 100, W: 15, skew: 1.25, pow: 0.75, color: budColor }));
+BD.push(() => blade({ x: -185, y: -40, ang: -2.6, L: 82, W: 13, skew: 1.25, pow: 0.75, color: budColor }));
+
+// ---- open flowers ----
+function lily(x, y, L, rot) {
+  const spin = rnd() < 0.5 ? 1 : -1;
+  // three outer tepals first, then three wider inner ones on top
+  for (const inner of [0, 1]) for (let k = 0; k < 3; k++) {
+    const a = rot + (k * 2 + inner) * Math.PI / 3 + (rnd() - 0.5) * 0.1;
+    const len = L * (inner ? 1 : 0.96) * (0.95 + rnd() * 0.1), W = L * (inner ? 0.25 : 0.19);
+    const spots = makeSpots(len, W);
+    FL.push(() => blade({ x, y, ang: a, L: len, W, skew: 1.12, pow: 0.78, bend: 0.07 * spin, color: tepalColor(len, spots, spin), noise: 7 }));
+  }
+  FL.push(() => blob(x, y, L * 0.09, d => mix([150, 180, 70], THROAT, d)));
+  // six stamens with rust anthers, one long pistil
+  for (let k = 0; k < 6; k++) {
+    const a = rot + k * Math.PI / 3 + Math.PI / 6 + (rnd() - 0.5) * 0.25;
+    const len = L * (0.55 + rnd() * 0.08), bend = (rnd() - 0.5) * 0.25;
+    const end = [x + Math.cos(a) * len, y + Math.sin(a) * len];
+    const mid = [x + Math.cos(a + bend) * len * 0.5, y + Math.sin(a + bend) * len * 0.5];
+    ST.push(() => stem(curve([x, y], mid, end, 30), 1.1, 0.8, [205, 222, 170]));
+    ST.push(() => blade({ x: end[0] - Math.cos(a + 1.4) * 7, y: end[1] - Math.sin(a + 1.4) * 7, ang: a + 1.4, L: 15, W: 3.4, pow: 0.6,
+      color: (t, s) => mix([120, 46, 26], [196, 92, 40], clamp01(0.5 - s * 0.5 + (rnd() - 0.5) * 0.6)) }));
+  }
+  const pa = rot + 0.4, pl = L * 0.68;
+  const pend = [x + Math.cos(pa) * pl, y + Math.sin(pa) * pl];
+  ST.push(() => stem(curve([x, y], [x + Math.cos(pa + 0.15) * pl * 0.5, y + Math.sin(pa + 0.15) * pl * 0.5], pend, 30), 1.6, 1.3, [170, 200, 120]));
+  ST.push(() => blob(pend[0], pend[1], 4.2, d => mix([90, 110, 50], [150, 170, 90], d)));
+}
+lily(-40, -150, 128, -0.3);
+lily(130, -20, 104, 0.5);
+
+[...S, ...LV, ...BD, ...FL, ...ST].forEach(f => f());
+animate(5, 410);
+</script>
+</body>
+</html>

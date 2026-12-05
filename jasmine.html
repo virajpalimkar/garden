@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Jasmine</title>
+<style>
+  body{background:#000;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}
+  canvas{display:block;max-width:100vmin;max-height:100vmin}
+</style>
+</head>
+<body>
+<canvas id="c" width="800" height="800"></canvas>
+<script>
+// Seeded random so the sprig looks the same every time
+let seed = 11;
+const rnd = () => { seed = (seed * 16807) % 2147483647; return (seed - 1) / 2147483646; };
+const lerp = (a, b, t) => a + (b - a) * t;
+const mix = (c1, c2, t) => [lerp(c1[0], c2[0], t), lerp(c1[1], c2[1], t), lerp(c1[2], c2[2], t)];
+
+const regions = []; // each region is a function that paints onto the offscreen canvas
+
+// A petal or leaf: grows from (cx,cy) in direction ang, length L, half-width W.
+// colorAt(t, s) gives the color at t (0 base .. 1 tip) and s (-1 edge .. 1 edge).
+function blade(cx, cy, ang, L, W, skew, pow, colorAt, glow) {
+  const ca = Math.cos(ang), sa = Math.sin(ang), step = 1.5;
+  const bands = new Map();
+  const R = L + 2;
+  for (let x = -R; x <= R; x += step) for (let y = -R; y <= R; y += step) {
+    const u = x * ca + y * sa, v = -x * sa + y * ca;
+    if (u < 0 || u > L) continue;
+    const t = u / L;
+    const w = W * Math.pow(Math.sin(Math.PI * Math.pow(t, skew)), pow);
+    if (w <= 0 || Math.abs(v) > w) continue;
+    let c = colorAt(t, v / w);
+    const n = (rnd() - 0.5) * 14;
+    c = c.map(k => Math.max(0, Math.min(255, Math.round((k + n) / 6) * 6)));
+    const key = c.join(',');
+    if (!bands.has(key)) bands.set(key, []);
+    bands.get(key).push([cx + x, cy + y]);
+  }
+  regions.push(g => {
+    if (glow) { g.shadowColor = glow; g.shadowBlur = 6; }
+    for (const [key, pts] of bands) {
+      g.fillStyle = `rgb(${key})`;
+      for (const p of pts) g.fillRect(p[0] - 1.1, p[1] - 1.1, 2.2, 2.2);
+    }
+    g.shadowBlur = 0;
+  });
+}
+
+// Stem as a dotted, slightly shaded line
+function stem(points, width, color) {
+  regions.push(g => {
+    for (let i = 0; i < points.length; i++) {
+      const [x, y] = points[i];
+      const w = width * (1 - 0.5 * i / points.length);
+      for (let k = 0; k < 6; k++) {
+        const c = mix(color, [20, 50, 20], rnd() * 0.5);
+        g.fillStyle = `rgb(${c.map(Math.round).join(',')})`;
+        g.fillRect(x + (rnd() - 0.5) * w - 1, y + (rnd() - 0.5) * w - 1, 2.2, 2.2);
+      }
+    }
+  });
+}
+
+function curve(p0, p1, p2, n) {
+  const out = [];
+  for (let i = 0; i <= n; i++) {
+    const t = i / n, a = (1 - t) * (1 - t), b = 2 * (1 - t) * t, c = t * t;
+    out.push([a * p0[0] + b * p1[0] + c * p2[0], a * p0[1] + b * p1[1] + c * p2[1]]);
+  }
+  return out;
+}
+
+// ---- colors ----
+const WHITE = [252, 250, 244], CREAM = [236, 238, 205], PINK = [236, 170, 190];
+const LEAF_DARK = [24, 78, 34], LEAF = [52, 124, 52], VEIN = [120, 170, 90];
+
+const petalColor = (t, s) => {
+  let c = mix(CREAM, WHITE, Math.min(1, t * 2.2));
+  c = mix(c, [205, 205, 195], Math.abs(s) * 0.25 * t); // soft edge shading
+  return c;
+};
+const budColor = (t, s) => mix(mix(WHITE, PINK, Math.pow(t, 1.6)), [170, 120, 140], Math.abs(s) * 0.3);
+const leafColor = (t, s) => {
+  const a = Math.abs(s);
+  if (a < 0.07) return VEIN;
+  return mix(LEAF, LEAF_DARK, a * 0.9 + (1 - t) * 0.1);
+};
+
+// ---- layout (centered on 0,0) ----
+const main = curve([20, 300], [-70, 60], [-10, -170], 160);
+const stemAt = t => main[Math.round(t * (main.length - 1))];
+
+const stems = [], leaves = [], buds = [], flowers = [];
+stems.push(() => stem(main, 7, [70, 120, 55]));
+
+// leaves in pairs along the main stem
+[0.18, 0.38, 0.58, 0.76].forEach((t, i) => {
+  const [x, y] = stemAt(t);
+  const side = i % 2 ? 1 : -1;
+  leaves.push(() => blade(x, y, -Math.PI / 2 + side * (1.0 + rnd() * 0.3), 95 - i * 10, 28 - i * 2, 1.0, 0.85, leafColor));
+  leaves.push(() => blade(x, y, -Math.PI / 2 - side * (0.9 + rnd() * 0.3), 80 - i * 8, 24 - i * 2, 1.0, 0.85, leafColor));
+});
+
+// flowers: [attach t on stem, flower x, y, petal count, size]
+const flowerSpots = [
+  [1.00, -10, -200, 5, 52],
+  [0.80, 95, -120, 5, 46],
+  [0.70, -125, -95, 6, 44],
+  [0.55, 75, -20, 5, 48],
+  [0.45, -115, 20, 5, 40],
+  [0.30, 60, 95, 6, 42],
+];
+flowerSpots.forEach(([t, fx, fy, n, size]) => {
+  const s = stemAt(t);
+  const mid = [(s[0] + fx) / 2 + (rnd() - 0.5) * 30, (s[1] + fy) / 2 - 20];
+  if (t < 1) stems.push(() => stem(curve(s, mid, [fx, fy], 40), 4, [80, 130, 60]));
+  const rot = rnd() * Math.PI * 2;
+  for (let k = 0; k < n; k++) {
+    const a = rot + k * Math.PI * 2 / n + (rnd() - 0.5) * 0.15;
+    flowers.push(() => blade(fx, fy, a, size * (0.9 + rnd() * 0.2), size * 0.36, 1.5, 0.75, petalColor, 'rgba(255,255,240,0.35)'));
+  }
+  flowers.push(() => blade(fx - 3, fy - 3, Math.PI / 4, 8, 4, 1, 1, () => [214, 210, 120]));
+});
+
+// buds: [x, y, angle]
+[[-60, -235, -1.9], [40, -215, -1.2], [135, -160, -0.7], [-170, -125, -2.4], [120, 20, -0.4], [-160, 55, 2.9]].forEach(([bx, by, a]) => {
+  const s = stemAt(0.5 + rnd() * 0.5);
+  stems.push(() => stem(curve([bx - Math.cos(a) * 40, by - Math.sin(a) * 40], [bx - Math.cos(a) * 20, by - Math.sin(a) * 20], [bx, by], 20), 3, [90, 135, 65]));
+  buds.push(() => blade(bx, by, a, 34, 7, 1.3, 0.8, budColor));
+});
+
+// build in reveal order: stems, leaves, buds, then flowers petal by petal
+[...stems, ...leaves, ...buds, ...flowers].forEach(f => f());
+
+// ---- animation ----
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+const off = document.createElement('canvas');
+off.width = off.height = 800;
+const g = off.getContext('2d');
+g.translate(400, 430);
+
+let revealed = 0, angle = 0, frame = 0;
+function step() {
+  frame++;
+  if (revealed < regions.length && frame % 5 === 0) regions[revealed++](g);
+  angle += 0.0015; // clockwise rotation
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.fillStyle = '#000';
+  ctx.fillRect(0, 0, 800, 800);
+  ctx.setTransform(1, 0, 0, 1, 400, 400);
+  ctx.rotate(angle);
+  ctx.drawImage(off, -400, -400);
+  requestAnimationFrame(step);
+}
+requestAnimationFrame(step);
+</script>
+</body>
+</html>
